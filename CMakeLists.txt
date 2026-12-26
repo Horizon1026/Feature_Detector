@@ -3,9 +3,11 @@ cmake_minimum_required( VERSION 3.10 )
 project( feature_detector )
 
 set( CMAKE_BUILD_TYPE "Debug" )
-set( CMAKE_CXX_FLAGS "-std=c++17 -O3 -g -Wall -pthread" )
+set( CMAKE_CXX_FLAGS "-O3 -g -Wall -pthread" )
 set( CMAKE_EXPORT_COMPILE_COMMANDS ON )
 set( CMAKE_CXX_STANDARD 20 )
+set( CMAKE_CXX_STANDARD_REQUIRED ON )
+set( CMAKE_CXX_EXTENSIONS OFF )
 
 # Add feature point/line detector and feature descriptor.
 set( FEATURE_DETECTOR_PATH ${PROJECT_SOURCE_DIR}/../Feature_Detector )
