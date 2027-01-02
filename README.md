@@ -11,10 +11,9 @@ Intergration of some simple sparse feature detect method.
 - [x] Feature line detector
     - [x] Line Segment Detector(LSD).
 - [x] NN feature point detector
-    - [x] Superpoint.
-    - [x] Superpoint with nms.
-    - [x] Disk.
-    - [x] Disk with nms.
+    - [x] SuperPoint heatmap.
+    - [x] DISK heatmap.
+    - [x] [XFeat](https://github.com/verlab/accelerated_features) heatmap.
 
 # Dependence
 

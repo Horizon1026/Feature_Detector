@@ -1,89 +1,117 @@
 #ifndef _NN_FEATURE_POINT_DETECTOR_H_
 #define _NN_FEATURE_POINT_DETECTOR_H_
 
-#include "basic_type.h"
-#include "datatype_image.h"
+#include "nn_feature_point_selector.h"
 #include "onnx_run_time.h"
+#include "slam_log_reporter.h"
+#include "slam_operations.h"
 
-#include "map"
+#include "algorithm"
+#include "type_traits"
 
 namespace feature_detector {
 
-/* Class NNFeaturePointDetector Declaration. */
+template <typename TDescriptor, typename TImage = GrayImage>
 class NNFeaturePointDetector {
 
 public:
-    enum class ModelType : uint8_t {
-        kSuperpointHeatmap = 0,
-        kSuperpointNms = 1,
-        kDiskHeatmap = 2,
-        kDiskNms = 3,
-    };
+    using DescriptorType = TDescriptor;
+    using ImageType = TImage;
 
-    struct Options {
-        int32_t kInvalidBoundary = 3;
-        int32_t kMinFeatureDistance = 15;
+    struct Options: NNFeaturePointSelector::Options {
+        OnnxRuntime::Options onnx;
         int32_t kMaxImageRows = 480;
         int32_t kMaxImageCols = 752;
-        int32_t kMaxNumberOfDetectedFeatures = 240;
-        float kMinResponse = 0.1f;
-        ModelType kModelType = ModelType::kSuperpointHeatmap;
-        bool kComputeDescriptors = false;
     };
 
-public:
-    NNFeaturePointDetector() = default;
     virtual ~NNFeaturePointDetector() = default;
 
-    bool Initialize();
-    template <typename NNFeatureDescriptorType>
-    bool DetectGoodFeaturesWithDescriptor(const GrayImage &image, std::vector<Vec2> &all_pixel_uv, std::vector<NNFeatureDescriptorType> &descriptors);
+    bool Initialize() {
+        RETURN_FALSE_IF(options_.kMaxImageRows <= 0 || options_.kMaxImageCols <= 0);
+        RETURN_FALSE_IF_FALSE(runtime_.Initialize(options_.onnx));
 
-    // Reference for member variables.
+        constexpr Eigen::Index kChannels = std::is_same_v<ImageType, RgbImage> ? 3 : 1;
+        MatImg buffer = MatImg::Zero(options_.kMaxImageRows * kChannels, options_.kMaxImageCols);
+        const ImageType image(buffer.data(), options_.kMaxImageRows, options_.kMaxImageCols);
+        std::vector<Vec2> features;
+        std::vector<DescriptorType> descriptors;
+        return DetectGoodFeaturesWithDescriptor(image, features, descriptors);
+    }
+
+    bool DetectGoodFeaturesWithDescriptor(const ImageType &image, std::vector<Vec2> &all_pixel_uv, std::vector<DescriptorType> &descriptors,
+                                          std::vector<float> *scores = nullptr) {
+        descriptors.clear();
+        if (scores) {
+            scores->clear();
+        }
+        RETURN_FALSE_IF(image.data() == nullptr || image.rows() <= 0 || image.cols() <= 0);
+        RETURN_FALSE_IF(options_.kInvalidBoundary < 0 || options_.kMinFeatureDistance < 0);
+        RETURN_FALSE_IF(options_.kMaxNumberOfDetectedFeatures < 0);
+        for (const auto &uv: all_pixel_uv) {
+            RETURN_FALSE_IF(!uv.allFinite() || uv.x() < 0 || uv.y() < 0 || uv.x() >= image.cols() || uv.y() >= image.rows());
+        }
+
+        RETURN_FALSE_IF_FALSE(SetInput(image));
+        RETURN_FALSE_IF_FALSE(runtime_.Inference());
+
+        const size_t existing = all_pixel_uv.size();
+        if (!ProcessOutput(image, all_pixel_uv, descriptors, scores) || descriptors.size() != all_pixel_uv.size() ||
+            (scores && scores->size() != all_pixel_uv.size())) {
+            all_pixel_uv.resize(existing);
+            descriptors.clear();
+            if (scores) {
+                scores->clear();
+            }
+            return false;
+        }
+        return true;
+    }
+
     Options &options() { return options_; }
-    // Const reference for member variables.
     const Options &options() const { return options_; }
 
+protected:
+    struct Heatmaps {
+        OnnxRuntime::Output<float> scores;
+        OnnxRuntime::Output<float> descriptors;
+    };
+
+    bool GetHeatmaps(int32_t rows, int32_t cols, int32_t descriptor_stride, Heatmaps &maps) const {
+        RETURN_FALSE_IF_FALSE(runtime_.GetOutput("scores", maps.scores));
+        RETURN_FALSE_IF_FALSE(runtime_.GetOutput("descriptors", maps.descriptors));
+        if (maps.scores.size() != 1 || maps.descriptors.size() != DescriptorType::RowsAtCompileTime ||
+            maps.scores.front().rows() != rows || maps.scores.front().cols() != cols ||
+            maps.descriptors.front().rows() * descriptor_stride != rows || maps.descriptors.front().cols() * descriptor_stride != cols) {
+            ReportError("[NNFeaturePointDetector] Unexpected heatmap or descriptor shape in " << options_.onnx.kModelFileNameWithPath);
+            return false;
+        }
+        return true;
+    }
+
+    static void SampleBilinear(const OnnxRuntime::Output<float> &maps, float x, float y, DescriptorType &descriptor) {
+        const int32_t x0 = static_cast<int32_t>(x);
+        const int32_t y0 = static_cast<int32_t>(y);
+        const int32_t x1 = std::min<int32_t>(x0 + 1, maps.front().cols() - 1);
+        const int32_t y1 = std::min<int32_t>(y0 + 1, maps.front().rows() - 1);
+        const float dx = x - x0;
+        const float dy = y - y0;
+        for (int32_t j = 0; j < descriptor.rows(); ++j) {
+            const auto &map = maps[j];
+            descriptor(j) = (1 - dy) * ((1 - dx) * map(y0, x0) + dx * map(y0, x1)) + dy * ((1 - dx) * map(y1, x0) + dx * map(y1, x1));
+        }
+        descriptor.normalize();
+    }
+
+    OnnxRuntime runtime_;
+    NNFeaturePointSelector selector_;
+
 private:
-    bool InferenceSession(const GrayImage &image);
-    bool CreateMask(const GrayImage &image, std::vector<Vec2> &features);
-    void DrawRectangleInMask(const int32_t row, const int32_t col, const int32_t radius);
-    void UpdateMaskByFeatures(const GrayImage &image, const std::vector<Vec2> &features);
+    virtual bool SetInput(const ImageType &image) = 0;
+    // Append new points without changing existing ones and return one descriptor per point.
+    virtual bool ProcessOutput(const ImageType &image, std::vector<Vec2> &features, std::vector<DescriptorType> &descriptors,
+                               std::vector<float> *scores) = 0;
 
-    bool DetectGoodFeaturesWithDescriptorBySuperpoint(const GrayImage &image, std::vector<Vec2> &all_pixel_uv,
-                                                      std::vector<SuperpointDescriptorType> &descriptors);
-    bool DetectGoodFeaturesWithDescriptorBySuperpointNms(const GrayImage &image, std::vector<Vec2> &all_pixel_uv,
-                                                         std::vector<SuperpointDescriptorType> &descriptors);
-    bool DetectGoodFeaturesWithDescriptorByDisk(const GrayImage &image, std::vector<Vec2> &all_pixel_uv, std::vector<DiskDescriptorType> &descriptors);
-    bool DetectGoodFeaturesWithDescriptorByDiskNms(const GrayImage &image, std::vector<Vec2> &all_pixel_uv, std::vector<DiskDescriptorType> &descriptors);
-
-    bool SelectKeypointCandidatesFromHeatMap(const MatImgF &heatmap);
-    bool SelectGoodFeaturesFromCandidates(std::vector<Vec2> &features);
-
-    template <typename NNFeatureDescriptorType>
-    bool ExtractDescriptorsForSelectedFeatures(const std::vector<Vec2> &features, const std::vector<Eigen::Map<const MatImgF>> &descriptors_matrices,
-                                               std::vector<NNFeatureDescriptorType> &descriptors);
-    template <typename NNFeatureDescriptorType>
-    bool DirectlySelectGoodFeaturesWithDescriptors(const Eigen::Map<const TMatImg<int64_t>> &candidates_pixel_uv,
-                                                   const Eigen::Map<const MatImgF> &candidates_score, const Eigen::Map<const MatImgF> &candidates_descriptor,
-                                                   const std::vector<int32_t> sorted_indices, std::vector<Vec2> &all_pixel_uv,
-                                                   std::vector<NNFeatureDescriptorType> &descriptors);
-
-private:
     Options options_;
-
-    static Ort::Env onnx_environment_;
-    Ort::SessionOptions session_options_;
-    Ort::Session session_ {nullptr};
-    Ort::MemoryInfo memory_info_ {nullptr};
-    Ort::RunOptions run_options_;
-    std::vector<std::string> input_names_;
-    std::vector<std::string> output_names_;
-    OnnxRuntime::MatrixTensor input_tensor_;
-    std::vector<Ort::Value> output_tensors_;
-
-    std::multimap<float, Pixel> candidates_;
-    MatImg mask_;
 };
 
 }  // namespace feature_detector
